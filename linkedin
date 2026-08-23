@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""
+linkedin — LinkedIn CLI  (v1)
+Search jobs, view postings, and look up companies from your terminal.
+Works in guest mode (no account needed) via linkedin.com's public pages.
+
+Usage:
+  linkedin jobs "python developer"       search jobs (guest)
+  linkedin jobs -l India -r Bihar        with location / recency filters
+  linkedin job <url-or-id>               one posting's details
+  linkedin company <slug>                company snapshot (about page)
+  linkedin open <url>                    print/open any LinkedIn URL
+"""
+
+import argparse
+import datetime as dt
+import html as htmlmod
+import json
+import re
+import shutil
+import subprocess
+import sys
+import textwrap
+import urllib.parse
+import urllib.request
+
+UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+BASE = "https://www.linkedin.com"
+GEO_HINTS = {
+    "india": "102713980", "united states": "103644278", "us": "103644278",
+    "united kingdom": "101165590", "uk": "101165590", "canada": "101174742",
+    "germany": "101282230", "australia": "101452733",
+    "singapore": "102454443", "united arab emirates": "106430935",
+    "uae": "106430935", "netherlands": "102890719",
+}
+
+
+def die(msg, code=1):
+    print(f"linkedin: error: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def color_enabled():
+    return sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+
+RESET, BOLD, DIM, CYAN, GREEN, YELLOW = (
+    "\033[0m", "\033[1m", "\033[2m", "\033[36m", "\033[32m", "\033[33m")
+
+
+def c(text, *codes):
+    if not color_enabled():
+        return str(text)
+    return "".join(codes) + str(text) + RESET
+
+
+def fetch(url, quiet=False):
+    req = urllib.request.Request(url, headers={
+        "User-Agent": UA,
+        "Accept": "text/html,application/xhtml+xml",
+        "Accept-Language": "en-US,en;q=0.9",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.read().decode("utf-8", "replace")
+    except Exception as e:
+        if quiet:
+            return None
+        die(f"fetch failed: {e}")
+
+
+def clean(s):
+    s = re.sub(r"<[^>]+>", " ", s or "")
+    return re.sub(r"\s+", " ", htmlmod.unescape(s)).strip()
+
+
+def ago(iso):
+    try:
+        d = dt.datetime.fromisoformat(iso.replace("Z", "+00:00"))
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=dt.timezone.utc)
+        days = (dt.datetime.now(dt.timezone.utc) - d).days
+        if days <= 0:
+            return "today"
+        if days == 1:
+            return "1 day ago"
+        if days < 30:
+            return f"{days} days ago"
+        months = days // 30
+        return f"{months} mo ago"
+    except Exception:
+        return ""
+
+
+# ---------------------------------------------------------------- jobs
+def parse_jobs(html):
+    cards = re.split(r"<li>", html)
+    out = []
+    for card in cards[1:]:
+        if "base-search-card__title" not in card:
+            continue
+        mt = re.search(r"base-search-card__title[^>]*>(.*?)</h3>", card, re.S)
+        mc = re.search(
+            r"base-search-card__subtitle[^>]*>\s*<a[^>]*>(.*?)</a>", card, re.S)
+        ml = re.search(r"job-search-card__location[^>]*>(.*?)</span>", card, re.S)
+        mlink = re.search(r'<a[^>]*href="([^"]*/jobs/view/[^"]+)"', card)
+        mdate = re.search(r'datetime="([^"]+)"', card)
+        if not (mt and mlink):
+            continue
+        link = mlink.group(1).split("?")[0]
+        m = (re.search(r"/jobs/view/[^/]*?-(\d+)", link)
+             or re.search(r"/jobs/view/(\d+)", link))
+        jid = m.group(1) if m else ""
+        out.append({
+            "title": clean(mt.group(1)),
+            "company": clean(mc.group(1)) if mc else "",
+            "location": clean(ml.group(1)) if ml else "",
+            "id": jid, "url": link,
+            "posted": ago(mdate.group(1)) if mdate else "",
+        })
+    return out
+
+
+def cmd_jobs(args):
+    q = " ".join(args.query) if args.query else ""
+    params = {"keywords": q} if q else {}
+    geo = (args.geo or "").strip()
+    loc = (args.location or "").strip()
+    if geo.lower() in GEO_HINTS:
+        params["geoId"] = GEO_HINTS[geo.lower()]
+    elif geo:
+        params["geoId"] = geo
+    if loc:
+        params["location"] = loc
+    if args.remote:
+        params["f_WT"] = "2"
+    if args.job_type:
+        params["f_TPR"] = {"day": "r86400", "week": "r604800",
+                           "month": "r2592000"}.get(args.job_type, "")
+    params["start"] = str((args.page - 1) * 25)
+    url = BASE + "/jobs/search?" + urllib.parse.urlencode(
+        {k: v for k, v in params.items() if v})
+    html = fetch(url)
+    jobs = parse_jobs(html)
+
+    if args.json:
+        print(json.dumps(jobs, indent=2, ensure_ascii=False))
+        return
+    if not jobs:
+        print(c("No guest results (LinkedIn may be throttling — retry in a "
+                "minute, or narrow the query).", YELLOW))
+        return
+    head = "── jobs"
+    if q:
+        head += f" · “{q}”"
+    if loc or geo:
+        head += f" · {loc or geo}"
+    head += f" · page {args.page}"
+    print(c(head + " ──", BOLD))
+    print()
+    for i, j in enumerate(jobs[:args.limit], 1):
+        line = (f"{c(str(i).rjust(3), DIM)} {c(j['title'][:70], BOLD)}\n"
+                f"     {c(j['company'], CYAN)} · {j['location']}")
+        if j["posted"]:
+            line += c(f" · {j['posted']}", DIM)
+        if j["id"]:
+            line += f"   #{j['id']}"
+        print(line)
+    print()
+    print(c("detail: linkedin job <id>   ·   more: -p 2", DIM))
+
+
+def parse_job_detail(html):
+    d = {}
+    m = re.search(r"<h1[^>]*>(.*?)</h1>", html, re.S)
+    if m:
+        d["title"] = clean(m.group(1))
+    m = re.search(r'topcard__flavor--black-link[^>]*>\s*(?:<[^>]+>\s*)*([^<]+?)\s*</a>',
+                  html, re.S)
+    if m:
+        d["company"] = clean(m.group(1))
+    m = re.search(r'topcard__flavor topcard__flavor--bullet">\s*([^<]+?)\s*</', html)
+    if m:
+        d["location"] = clean(m.group(1))
+    mapp = re.search(r'([\d,]+)\s*applicant', html)
+    if mapp:
+        d["applicants"] = mapp.group(1)
+    # criteria list (seniority, employment type, etc.)
+    crits = re.findall(
+        r'description__job-criteria-text[^>]*>(.*?)</span>', html, re.S)
+    labels = re.findall(
+        r'job-criteria__text--criteria[^>]*>(.*?)</span>', html, re.S)
+    if crits:
+        d["criteria"] = [clean(x) for x in crits]
+    if labels:
+        d["criteria_labels"] = [clean(x) for x in labels]
+    # description
+    m = re.search(r'show-more-less-html__markup[^>]*>(.*?)(?:</div>)?\s*<section|'
+                  r'show-more-less-html__markup[^>]*>(.*)', html, re.S)
+    if m:
+        body = re.sub(r"<br\s*/?>", "\n", m.group(1))
+        body = re.sub(r"</(p|li|div|h\d)>", "\n", body)
+        body = re.sub(r"<li[^>]*>", "  • ", body)
+        d["description"] = clean_multiline(body)
+    return d
+
+
+def clean_multiline(s):
+    import html as _h
+    s = re.sub(r"<[^>]+>", "", s)
+    s = _h.unescape(s)
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in s.splitlines()]
+    return "\n".join(ln for ln in lines if ln)
+
+
+def cmd_job(args):
+    ident = args.id.strip()
+    if ident.isdigit():
+        url = f"{BASE}/jobs/view/{ident}"
+    elif "linkedin.com/jobs/view" in ident:
+        url = ident.split("?")[0]
+    else:
+        die("pass a numeric job id or a linkedin.com/jobs/view URL")
+    html = fetch(url)
+    if args.json:
+        print(json.dumps(parse_job_detail(html), indent=2, ensure_ascii=False))
+        return
+    d = parse_job_detail(html)
+    if not d:
+        die("could not parse that posting (it may have expired)")
+    w = max(len(k) for k in d if k != "description")
+    for k, v in d.items():
+        if k == "description":
+            continue
+        print(f"{c((k + ':').ljust(w + 1), CYAN)} {v}")
+    if d.get("description"):
+        print()
+        print(textwrap.indent(d["description"][:6000], "  "))
+    print()
+    print(c(url, DIM))
+
+
+# ---------------------------------------------------------------- company
+def parse_company(html):
+    d = {}
+    m = re.search(r'<h1[^>]*>(.*?)</h1>', html, re.S)
+    if m:
+        d["name"] = clean(m.group(1))
+    m = re.search(r'org-about-us-organization-description[^>]*>(.*?)</p>', html, re.S) \
+        or re.search(r'about-us__description[^>]*>(.*?)</p>', html, re.S)
+    tagline = re.search(r'<h2[^>]*>(.*?)</h2>', html, re.S)
+    if tagline and d.get("name") not in clean(tagline.group(1)):
+        d["tagline"] = clean(tagline.group(1))[:120]
+    desc = re.search(r'(?:About us|overview)</h2>(.*?)(?:</section>|Website)', html, re.S) \
+        or re.search(r'"description":"(.*?)","', html)
+    if desc:
+        txt = desc.group(1)
+        txt = txt.encode().decode("unicode_escape", "ignore") if "\\u" in txt else txt
+        d["about"] = clean(txt)[:1200]
+    specs = re.findall(r'(?i)(?:industry|Company size|Headquarters|Founded|Website)'
+                       r'</(?:h3|dt|span)>?\s*(?:<[^>]+>)*([^<{]+)', html)
+    if specs:
+        d["facts"] = [clean(s) for s in specs[:6]]
+    followers = re.search(r'([\d.,KM+]+)\s*followers', html)
+    if followers:
+        d["followers"] = followers.group(1)
+    employees = re.search(r'([\d,+]+)\s*employees', html)
+    if employees:
+        d["employees_on_linkedin"] = employees.group(1)
+    website = re.search(r'href="(https?://[^"]*)"[^>]*rel="nofollow noopener noreferrer"', html)
+    if website and "linkedin.com" not in website.group(1):
+        d["website"] = website.group(1)
+    return d
+
+
+def cmd_company(args):
+    slug = args.slug.strip().lstrip("/").replace("company/", "").split("?")[0].split("/")[0]
+    url = f"{BASE}/company/{urllib.parse.quote(slug)}/"
+    html = fetch(url, quiet=True)
+    if html is None:
+        die("could not fetch that company page (may be private or renamed)")
+    d = parse_company(html)
+    if args.json:
+        print(json.dumps(d, indent=2, ensure_ascii=False))
+        return
+    if not d.get("name"):
+        die(f"no data found for '{slug}' (page may require login)")
+    for k, v in d.items():
+        if isinstance(v, list):
+            print(f"{c(k + ':', CYAN)}")
+            for x in v:
+                print(f"  - {x}")
+        else:
+            print(f"{c(k + ':', CYAN)} {v}")
+    print(c("\n" + url, DIM))
+
+
+# ---------------------------------------------------------------- misc
+def cmd_open(args):
+    url = args.url.strip()
+    if url.isdigit() and len(url) >= 6:      # bare job id
+        url = f"{BASE}/jobs/view/{url}"
+    if not url.startswith("http"):
+        url = BASE + "/" + url.lstrip("/")
+    browser = shutil.which("xdg-open") or shutil.which("open")
+    if browser and sys.stdout.isatty():
+        subprocess.run([browser, url])
+    print(url)
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="linkedin",
+        description="Search LinkedIn from the terminal (guest mode — no login).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=textwrap.dedent("""\
+          examples:
+            linkedin jobs "python developer"           job search
+            linkedin jobs -l India --remote --week     remote, posted this week
+            linkedin job 4212990049877                 one posting's full text
+            linkedin company stripe                    company snapshot
+            linkedin --json jobs "devops"              machine-readable output"""))
+    ap.add_argument("--json", action="store_true", help="raw JSON output")
+    sub = ap.add_subparsers(dest="cmd")
+
+    sp = sub.add_parser("jobs", help="search jobs")
+    sp.add_argument("query", nargs="*", help="keywords")
+    sp.add_argument("-l", "--location", help="free-text location filter")
+    sp.add_argument("-g", "--geo", help="country name or geoId "
+                    "(india/us/uk/canada/germany/singapore/uae...)")
+    sp.add_argument("--remote", action="store_true", help="remote only")
+    sp.add_argument("--job_type", choices=["day", "week", "month"],
+                    help="posted within")
+    sp.add_argument("-p", "--page", type=int, default=1)
+    sp.add_argument("-n", "--limit", type=int, default=15)
+    sp.set_defaults(fn=cmd_jobs)
+
+    sp = sub.add_parser("job", help="one job posting by id or URL")
+    sp.add_argument("id")
+    sp.set_defaults(fn=cmd_job)
+
+    sp = sub.add_parser("company", help="company snapshot by slug")
+    sp.add_argument("slug")
+    sp.set_defaults(fn=cmd_company)
+
+    sp = sub.add_parser("open", help="print/open a LinkedIn URL")
+    sp.add_argument("url")
+    sp.set_defaults(fn=cmd_open)
+
+    args = ap.parse_args()
+    fn = getattr(args, "fn", None)
+    if not fn:
+        ap.print_help()
+        return
+    if not hasattr(args, "json"):
+        args.json = False
+    fn(args)
+
+
+if __name__ == "__main__":
+    import os
+    main()
